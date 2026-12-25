@@ -7,6 +7,7 @@ with sensible defaults for continuous monitoring.
 
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 # Ensure UTF-8 output encoding on Windows consoles
@@ -16,10 +17,13 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-# Load .env file
+# Explicit path to the project root .env file
+ENV_PATH: Path = Path(__file__).resolve().parent / ".env"
+
+# Load .env file explicitly from the project root
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(dotenv_path=ENV_PATH)
 except ImportError:
     pass
 
