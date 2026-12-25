@@ -1,9 +1,9 @@
 """
-test_scraper.py - SSC Portal Scraper Diagnostic Script
--------------------------------------------------------
-This script tests the web scraping functionality implemented in scraper.py.
-It connects to the official Staff Selection Commission website (https://ssc.gov.in/)
-using Playwright and displays the extracted notices in a clear, readable format.
+check_scraper.py - Manual Live SSC Portal Scraper Diagnostic Script
+-------------------------------------------------------------------
+Run manually (`python check_scraper.py`) to verify live scraping against
+the official Staff Selection Commission website (https://ssc.gov.in/).
+Not collected by pytest because it makes real network/browser requests.
 
 Requirements Verified:
 1. JavaScript-rendered content handling with Playwright.

@@ -1,52 +1,61 @@
 """
-test_classifier.py - Classifier Diagnostic and Verification Script
--------------------------------------------------------------------
-This script verifies that:
-1. 'ssc_classifier.joblib' can be safely loaded.
-2. The TF-IDF + Logistic Regression pipeline accurately predicts categories.
-3. Confidence percentages and probability scores are output correctly.
-4. Unseen/edge-case notice headlines are handled gracefully.
+test_classifier.py - Pytest Suite for Notice Classification
+------------------------------------------------------------
+Verifies the NoticeClassifier wrapper, ML pipeline training/loading,
+probability outputs, edge cases, and deterministic rule-based fallback.
+
+Isolation:
+- Trains a temporary test model in pytest's temp directory so tests do not
+  depend on any git-ignored '.joblib' file on disk.
+- Makes zero network or Telegram calls.
 """
 
-import os
-import sys
+import joblib
+import pytest
 
-# Ensure UTF-8 output encoding on Windows consoles
-if hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
+from classifier import NoticeClassifier, predict_notice_category, rule_based_classify
+from train_model import build_pipeline, load_and_validate_data
 
-from classifier import NoticeClassifier
+EXPECTED_CATEGORIES = {
+    "Admit Card",
+    "Answer Key",
+    "Exam Schedule",
+    "Other",
+    "Recruitment",
+    "Result",
+    "Syllabus",
+}
 
-MODEL_FILE = "ssc_classifier.joblib"
+
+@pytest.fixture(scope="module")
+def trained_model_path(tmp_path_factory) -> str:
+    """Trains a temporary TF-IDF + Logistic Regression model from training_data.csv."""
+    df = load_and_validate_data("training_data.csv")
+    pipeline = build_pipeline()
+    pipeline.fit(df["text"], df["category"])
+
+    model_file = tmp_path_factory.mktemp("classifier_model") / "test_classifier.joblib"
+    joblib.dump(pipeline, model_file)
+    return str(model_file)
 
 
-def run_classifier_tests():
-    print("=" * 70)
-    print("🧠 SSC AI Notification Bot - Notice Classification Diagnostic Test")
-    print("=" * 70)
+@pytest.fixture(scope="module")
+def loaded_classifier(trained_model_path) -> NoticeClassifier:
+    """Returns a NoticeClassifier loaded with the temporary test model."""
+    clf = NoticeClassifier(model_path=trained_model_path)
+    loaded = clf.load_model()
+    assert loaded is True
+    return clf
 
-    # Check if model exists
-    if not os.path.exists(MODEL_FILE):
-        print(f"❌ [Model Error] '{MODEL_FILE}' not found!")
-        print("   Please train the model first by running:")
-        print("   python train_model.py")
-        print("=" * 70)
-        return
 
-    classifier = NoticeClassifier(model_path=MODEL_FILE)
-    if not classifier.load_model():
-        print("❌ [Load Error] Failed to load classifier pipeline from disk.")
-        return
+def test_load_valid_model_succeeds(loaded_classifier):
+    assert loaded_classifier.is_fallback is False
+    assert set(loaded_classifier.categories) == EXPECTED_CATEGORIES
 
-    print(f"✅ Model successfully loaded from: '{MODEL_FILE}'")
-    print(f"   Supported Categories ({len(classifier.categories)}): {', '.join(classifier.categories)}\n")
 
-    # Sample unseen test headlines representing diverse categories
-    test_cases = [
-        # (Sample Headline, Expected Focus)
+@pytest.mark.parametrize(
+    "title,expected_category",
+    [
         ("Combined Graduate Level Examination 2026 - Declaration of Tier-I Written Exam Results", "Result"),
         ("Uploading of Tentative Answer Keys and Response Sheets for Junior Engineer Examination 2026", "Answer Key"),
         ("Important Notice: Schedule of Computer Based Examination for Sub-Inspector in Delhi Police", "Exam Schedule"),
@@ -54,33 +63,79 @@ def run_classifier_tests():
         ("Notice of Combined Higher Secondary (10+2) Level Examination 2026 - Apply Online", "Recruitment"),
         ("Scheme of Examination and Detailed Indicative Syllabus for Stenographer Grade C and D", "Syllabus"),
         ("Corrigendum regarding change of examination center in Northern Region", "Other"),
-        ("Cancellation of Candidature of selected candidate under Phase-XII Selection Posts", "Other"),
-    ]
-
-    print("-" * 70)
-    print(f"{'#':<3} {'Predicted Category':<16} {'Conf.':<8} {'Notice Title'}")
-    print("-" * 70)
-
-    for idx, (title, expected) in enumerate(test_cases, 1):
-        pred_category, confidence, prob_dict = classifier.predict_with_confidence(title)
-        conf_pct = f"{confidence * 100:.1f}%"
-        print(f"[{idx}] {pred_category:<16} {conf_pct:<8} {title}")
-
-    print("-" * 70)
-    print("\n🔍 Edge-Case & Robustness Checks:")
-
-    # Edge Case 1: Empty string
-    empty_pred = classifier.predict("")
-    print(f"• Empty string input        -> '{empty_pred}' (Handled safely)")
-
-    # Edge Case 2: Gibberish text
-    gibberish_pred, gibberish_conf, _ = classifier.predict_with_confidence("asdkjhasd random text qwerty")
-    print(f"• Unrelated text input      -> '{gibberish_pred}' (Confidence: {gibberish_conf*100:.1f}%)")
-
-    print("\n" + "=" * 70)
-    print("🎉 ALL CLASSIFIER INFERENCE TESTS COMPLETED SUCCESSFULLY!")
-    print("=" * 70)
+    ],
+)
+def test_predict_expected_categories(loaded_classifier, title, expected_category):
+    predicted = loaded_classifier.predict(title)
+    assert predicted == expected_category
 
 
-if __name__ == "__main__":
-    run_classifier_tests()
+def test_predict_with_confidence_returns_valid_distribution(loaded_classifier):
+    title = "Uploading of Tentative Answer Keys and Response Sheets for Junior Engineer Examination 2026"
+    category, confidence, prob_dict = loaded_classifier.predict_with_confidence(title)
+
+    assert category in EXPECTED_CATEGORIES
+    assert 0.0 <= confidence <= 1.0
+    assert set(prob_dict.keys()) == EXPECTED_CATEGORIES
+    assert sum(prob_dict.values()) == pytest.approx(1.0, abs=1e-2)
+    assert confidence == pytest.approx(max(prob_dict.values()), abs=1e-3)
+
+
+@pytest.mark.parametrize("empty_input", ["", "   ", "\n\t"])
+def test_empty_and_whitespace_input_returns_other(loaded_classifier, empty_input):
+    assert loaded_classifier.predict(empty_input) == "Other"
+    category, confidence, prob_dict = loaded_classifier.predict_with_confidence(empty_input)
+    assert category == "Other"
+    assert confidence == 1.0
+    assert prob_dict == {"Other": 1.0}
+
+
+def test_unseen_gibberish_input_returns_valid_category(loaded_classifier):
+    category, confidence, prob_dict = loaded_classifier.predict_with_confidence(
+        "asdkjhasd random text qwerty"
+    )
+    assert category in EXPECTED_CATEGORIES
+    assert 0.0 <= confidence <= 1.0
+    assert category in prob_dict
+
+
+def test_missing_model_activates_rule_fallback(tmp_path):
+    missing_path = str(tmp_path / "does_not_exist.joblib")
+    clf = NoticeClassifier(model_path=missing_path)
+
+    loaded = clf.load_model()
+    assert loaded is False
+    assert clf.is_fallback is True
+
+    assert clf.predict("Status of E-Admit Card for CGL Exam") == "Admit Card"
+    assert clf.predict("Final Answer Key and Response Sheet") == "Answer Key"
+    assert clf.predict("Declaration of Final Result and Marks") == "Result"
+    assert clf.predict("Detailed Indicative Syllabus of Examination") == "Syllabus"
+    assert clf.predict("Tentative Schedule of Computer Based Examination") == "Exam Schedule"
+    assert clf.predict("Notice of Examination - Apply Online") == "Recruitment"
+    assert clf.predict("Change of headquarters address") == "Other"
+
+
+def test_corrupted_model_activates_rule_fallback(tmp_path):
+    corrupt_path = tmp_path / "corrupt.joblib"
+    corrupt_path.write_bytes(b"not a valid joblib pickle payload")
+
+    clf = NoticeClassifier(model_path=str(corrupt_path))
+    loaded = clf.load_model()
+
+    assert loaded is False
+    assert clf.is_fallback is True
+    assert clf.predict("Download Admit Card for MTS Exam") == "Admit Card"
+
+
+def test_rule_based_classify_direct_cases():
+    assert rule_based_classify("Hall Ticket Released") == "Admit Card"
+    assert rule_based_classify("Unrelated announcement") == "Other"
+
+
+def test_predict_notice_category_convenience_helper(trained_model_path):
+    result = predict_notice_category(
+        "Combined Graduate Level Exam Tier-I Final Result",
+        model_path=trained_model_path,
+    )
+    assert result == "Result"

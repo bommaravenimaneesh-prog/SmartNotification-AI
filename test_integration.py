@@ -1,168 +1,227 @@
 """
-test_integration.py - End-to-End Pipeline Integration Test Suite
-----------------------------------------------------------------
-This test verifies the entire integration between:
+test_integration.py - Pytest End-to-End Pipeline Integration Suite
+------------------------------------------------------------------
+Verifies integration across:
 1. Database change detection (database.py)
 2. Machine learning classification (classifier.py)
-3. Telegram alert formatting and delivery confirmation (telegram_bot.py logic)
-4. Pipeline lifecycle management (main.py logic)
+3. Telegram alert formatting and delivery lifecycle (main.py)
+4. Full cycle orchestration with mocked external services
 
 Safety Notice:
-- Uses an isolated temporary database ('test_integration_flow.db').
-- DOES NOT send real messages to Telegram (simulates API responses).
-- Real production database ('notices.db') is never modified.
+- Uses pytest's tmp_path fixture for isolated temporary databases.
+- Trains a tiny self-contained model inside a temporary directory so tests
+  do not depend on any git-ignored '.joblib' file on disk.
+- Mocks Playwright scraping and Telegram delivery so zero real network
+  requests or Telegram messages are sent.
 """
 
-import os
-import sys
+from unittest.mock import patch
 
-# Ensure UTF-8 output encoding on Windows consoles
-if hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except Exception:
-        pass
+import joblib
+import pytest
 
 import database
+import main
 from classifier import NoticeClassifier
-from main import format_alert_message
-
-TEST_DB = "test_integration_flow.db"
+from train_model import build_pipeline
 
 
-def cleanup():
-    if os.path.exists(TEST_DB):
-        try:
-            os.remove(TEST_DB)
-        except Exception:
-            pass
+HISTORICAL_BATCH = [
+    {
+        "title": "Tentative Annual Calendar of Examinations for Year 2026",
+        "publication_date": "Oct 01, 2026",
+        "official_notice_url": "https://ssc.gov.in/api/attachment/uploads/calendar.pdf",
+        "document_url": "https://ssc.gov.in/api/attachment/uploads/calendar.pdf",
+        "source_page_url": "https://ssc.gov.in/",
+    },
+    {
+        "title": "Admit Card for Document Verification of CHSL Exam 2025",
+        "publication_date": "Oct 05, 2026",
+        "official_notice_url": "https://ssc.gov.in/api/attachment/uploads/chsl_admit.pdf",
+        "document_url": "https://ssc.gov.in/api/attachment/uploads/chsl_admit.pdf",
+        "source_page_url": "https://ssc.gov.in/",
+    },
+]
+
+CONTROLLED_NOTICE = {
+    "title": "Combined Graduate Level Examination 2026 - Declaration of Final Results",
+    "publication_date": "Oct 23, 2026",
+    "official_notice_url": "https://ssc.gov.in/api/attachment/uploads/cgl_results_2026.pdf",
+    "document_url": "https://ssc.gov.in/api/attachment/uploads/cgl_results_2026.pdf",
+    "source_page_url": "https://ssc.gov.in/",
+}
 
 
-def run_integration_tests():
-    print("=" * 70)
-    print("🧪 SSC AI Notification Bot - Full Pipeline Integration Test Suite")
-    print("=" * 70)
-    print(f"Isolated Test Database: '{TEST_DB}'\n")
+@pytest.fixture(scope="module")
+def integration_classifier(tmp_path_factory) -> NoticeClassifier:
+    """Trains a small self-contained test model in a temporary directory."""
+    texts = [
+        "Declaration of Final Result of Combined Graduate Level Examination",
+        "Junior Engineer Examination Declaration of Written Exam Results",
+        "Multi Tasking Staff Examination Final Result and Marks",
+        "Notice of Examination Apply Online Recruitment Notification",
+        "Schedule of Computer Based Examination Tentative Calendar",
+        "Uploading of Tentative Answer Keys and Response Sheets",
+        "Download Admit Card E-Admission Certificate Hall Ticket",
+        "Detailed Scheme and Indicative Syllabus of Examination",
+        "Corrigendum regarding change of examination centre",
+    ]
+    labels = [
+        "Result",
+        "Result",
+        "Result",
+        "Recruitment",
+        "Exam Schedule",
+        "Answer Key",
+        "Admit Card",
+        "Syllabus",
+        "Other",
+    ]
 
-    cleanup()
+    pipeline = build_pipeline()
+    pipeline.fit(texts, labels)
 
-    try:
-        # Step 1: Initialize Database & Classifier
-        print("[Step 1] Initializing database and ML classifier...")
-        database.init_db(TEST_DB)
-        classifier = NoticeClassifier(model_path="ssc_classifier.joblib")
-        assert classifier.load_model(), "Failed to load trained model!"
-        print(f"  -> Model loaded with {len(classifier.categories)} categories.\n")
+    model_file = tmp_path_factory.mktemp("integration_model") / "test_integration.joblib"
+    joblib.dump(pipeline, model_file)
 
-        # Step 2: Establish Initial Baseline with 2 Historical Notices
-        print("[Step 2] Simulating initial run (Baseline Establishment)...")
-        historical_batch = [
-            {
-                "title": "Tentative Annual Calendar of Examinations for Year 2026",
-                "publication_date": "Oct 01, 2026",
-                "official_notice_url": "https://ssc.gov.in/api/attachment/uploads/calendar.pdf",
-                "document_url": "https://ssc.gov.in/api/attachment/uploads/calendar.pdf",
-                "source_page_url": "https://ssc.gov.in/"
-            },
-            {
-                "title": "Admit Card for Document Verification of CHSL Exam 2025",
-                "publication_date": "Oct 05, 2026",
-                "official_notice_url": "https://ssc.gov.in/api/attachment/uploads/chsl_admit.pdf",
-                "document_url": "https://ssc.gov.in/api/attachment/uploads/chsl_admit.pdf",
-                "source_page_url": "https://ssc.gov.in/"
-            }
-        ]
-
-        baseline_res = database.process_notices(historical_batch, db_path=TEST_DB)
-        assert baseline_res["is_baseline"] is True, "First run was not identified as baseline!"
-        assert len(baseline_res["new"]) == 0, "Baseline run should queue 0 alerts!"
-        assert len(baseline_res["unchanged"]) == 2, "Historical notices should be stored as baseline!"
-        print("  -> PASSED: Baseline properly established without generating alerts.\n")
-
-        # Step 3: Introduce a Controlled New Notice
-        print("[Step 3] Introducing controlled new test notice into pipeline...")
-        controlled_notice = {
-            "title": "Combined Graduate Level Examination 2026 - Declaration of Final Results",
-            "publication_date": "Oct 23, 2026",
-            "official_notice_url": "https://ssc.gov.in/api/attachment/uploads/cgl_results_2026.pdf",
-            "document_url": "https://ssc.gov.in/api/attachment/uploads/cgl_results_2026.pdf",
-            "source_page_url": "https://ssc.gov.in/"
-        }
-
-        # New scrape contains the 2 historical notices + 1 new notice
-        current_scrape = list(historical_batch) + [controlled_notice]
-
-        detection_res = database.process_notices(current_scrape, db_path=TEST_DB)
-        assert detection_res["is_baseline"] is False, "Subsequent run should not be baseline!"
-        assert len(detection_res["new"]) == 1, f"Expected 1 new notice, got {len(detection_res['new'])}"
-        assert len(detection_res["unchanged"]) == 2, "Historical notices should remain unchanged!"
-        print("  -> PASSED: Detection engine recognized the new notice.\n")
-
-        # Step 4: AI Classification & Message Formatting
-        print("[Step 4] Testing ML classification and alert formatting...")
-        new_item = detection_res["new"][0]
-        category, confidence, prob_dict = classifier.predict_with_confidence(new_item["title"])
-
-        print(f"  • Title:      {new_item['title']}")
-        print(f"  • Predicted:  {category} (Confidence: {confidence*100:.1f}%)")
-
-        assert category == "Result", f"Expected 'Result', but got '{category}'"
-        assert confidence > 0.0, "Confidence score must be greater than 0"
-
-        formatted_msg = format_alert_message(new_item, category, confidence, is_update=False)
-        assert "📢 <b>[NEW SSC NOTIFICATION]</b>" in formatted_msg
-        assert "Result" in formatted_msg
-        assert new_item["title"] in formatted_msg
-        assert new_item["document_url"] in formatted_msg
-        print("  -> PASSED: Machine learning classified notice as 'Result' with valid HTML template.\n")
-
-        # Step 5: Telegram Delivery Acknowledgment Test
-        print("[Step 5] Testing Telegram delivery status lifecycle...")
-        pending_alerts = database.get_pending_notifications(TEST_DB)
-        assert len(pending_alerts) == 1, "There should be exactly 1 pending alert."
-        notice_id = pending_alerts[0]["notice_id"]
-
-        # Simulate Telegram confirmation: mark as sent
-        database.mark_as_notified(notice_id, status="sent", db_path=TEST_DB)
-
-        # Verify notice is no longer pending
-        remaining = database.get_pending_notifications(TEST_DB)
-        assert len(remaining) == 0, "Notice should no longer be pending after confirmation."
-        print("  -> PASSED: Notice successfully transitioned to 'sent' upon delivery.\n")
-
-        # Step 6: Deduplication Re-test (Bot Restart Simulation)
-        print("[Step 6] Simulating bot restart (Deduplication Check)...")
-        restart_res = database.process_notices(current_scrape, db_path=TEST_DB)
-        assert len(restart_res["new"]) == 0, "No notices should be flagged as new on restart!"
-        assert len(restart_res["updated"]) == 0, "No notices should be updated!"
-        assert len(restart_res["unchanged"]) == 3, "All 3 notices should be unchanged!"
-        print("  -> PASSED: Bot restart does not re-alert existing notices.\n")
-
-        # Step 7: Content Update / Corrigendum Detection
-        print("[Step 7] Testing Corrigendum / Content revision detection...")
-        updated_controlled_notice = dict(controlled_notice)
-        updated_controlled_notice["title"] = "Combined Graduate Level Examination 2026 - REVISED Final Results and Cut-Off Marks"
-        updated_controlled_notice["document_url"] = "https://ssc.gov.in/api/attachment/uploads/cgl_results_revised.pdf"
-
-        revised_scrape = list(historical_batch) + [updated_controlled_notice]
-        update_res = database.process_notices(revised_scrape, db_path=TEST_DB)
-
-        assert len(update_res["updated"]) == 1, "Modified notice should be detected as updated!"
-        assert len(update_res["new"]) == 0, "Modified notice must NOT be treated as a brand new notice!"
-
-        updated_item = update_res["updated"][0]
-        update_msg = format_alert_message(updated_item, "Result", 0.95, is_update=True)
-        assert "⚠️ <b>[SSC UPDATE / CORRIGENDUM]</b>" in update_msg
-        print("  -> PASSED: Successfully detected revision as 'update' with corrigendum template.\n")
-
-        print("=" * 70)
-        print("🎉 ALL 7 PIPELINE INTEGRATION TESTS PASSED PERFECTLY!")
-        print("=" * 70)
-
-    finally:
-        cleanup()
-        print(f"Cleaned up temporary integration test database '{TEST_DB}'.\n")
+    clf = NoticeClassifier(model_path=str(model_file))
+    assert clf.load_model() is True
+    assert clf.is_fallback is False
+    return clf
 
 
-if __name__ == "__main__":
-    run_integration_tests()
+@pytest.fixture
+def db_path(tmp_path) -> str:
+    """Provides a fresh isolated SQLite file path for each integration test."""
+    path = str(tmp_path / "test_integration.db")
+    database.init_db(path)
+    return path
+
+
+def test_baseline_run_establishes_history_without_alerts(db_path):
+    baseline_res = database.process_notices(HISTORICAL_BATCH, db_path=db_path)
+
+    assert baseline_res["is_baseline"] is True
+    assert len(baseline_res["new"]) == 0
+    assert len(baseline_res["unchanged"]) == 2
+
+
+def test_new_notice_detected_after_baseline(db_path):
+    database.process_notices(HISTORICAL_BATCH, db_path=db_path)
+
+    current_scrape = list(HISTORICAL_BATCH) + [CONTROLLED_NOTICE]
+    detection_res = database.process_notices(current_scrape, db_path=db_path)
+
+    assert detection_res["is_baseline"] is False
+    assert len(detection_res["new"]) == 1
+    assert len(detection_res["unchanged"]) == 2
+    assert detection_res["new"][0]["title"] == CONTROLLED_NOTICE["title"]
+
+
+def test_new_notice_classified_and_formatted_as_html(db_path, integration_classifier):
+    database.process_notices(HISTORICAL_BATCH, db_path=db_path)
+    detection_res = database.process_notices(
+        list(HISTORICAL_BATCH) + [CONTROLLED_NOTICE],
+        db_path=db_path,
+    )
+
+    new_item = detection_res["new"][0]
+    category, confidence, _ = integration_classifier.predict_with_confidence(new_item["title"])
+
+    assert category == "Result"
+    assert confidence > 0.0
+
+    formatted_msg = main.format_alert_message(new_item, category, confidence, is_update=False)
+    assert "📢 <b>[NEW SSC NOTIFICATION]</b>" in formatted_msg
+    assert "Result" in formatted_msg
+    assert new_item["title"] in formatted_msg
+    assert new_item["document_url"] in formatted_msg
+
+
+def test_delivery_acknowledgment_marks_notice_sent(db_path):
+    database.process_notices(HISTORICAL_BATCH, db_path=db_path)
+    database.process_notices(list(HISTORICAL_BATCH) + [CONTROLLED_NOTICE], db_path=db_path)
+
+    pending_alerts = database.get_pending_notifications(db_path)
+    assert len(pending_alerts) == 1
+
+    database.mark_as_notified(pending_alerts[0]["notice_id"], status="sent", db_path=db_path)
+    assert len(database.get_pending_notifications(db_path)) == 0
+
+
+def test_restart_deduplication_ignores_already_processed_notices(db_path):
+    current_scrape = list(HISTORICAL_BATCH) + [CONTROLLED_NOTICE]
+    database.process_notices(HISTORICAL_BATCH, db_path=db_path)
+    database.process_notices(current_scrape, db_path=db_path)
+
+    restart_res = database.process_notices(current_scrape, db_path=db_path)
+    assert len(restart_res["new"]) == 0
+    assert len(restart_res["updated"]) == 0
+    assert len(restart_res["unchanged"]) == 3
+
+
+def test_corrigendum_revision_detected_as_update_not_new(db_path):
+    database.process_notices(HISTORICAL_BATCH, db_path=db_path)
+    database.process_notices(list(HISTORICAL_BATCH) + [CONTROLLED_NOTICE], db_path=db_path)
+
+    updated_notice = dict(CONTROLLED_NOTICE)
+    updated_notice["title"] = (
+        "Combined Graduate Level Examination 2026 - REVISED Final Results and Cut-Off Marks"
+    )
+    updated_notice["document_url"] = (
+        "https://ssc.gov.in/api/attachment/uploads/cgl_results_revised.pdf"
+    )
+
+    update_res = database.process_notices(
+        list(HISTORICAL_BATCH) + [updated_notice],
+        db_path=db_path,
+    )
+    assert len(update_res["updated"]) == 1
+    assert len(update_res["new"]) == 0
+
+    update_msg = main.format_alert_message(update_res["updated"][0], "Result", 0.95, is_update=True)
+    assert "⚠️ <b>[SSC UPDATE / CORRIGENDUM]</b>" in update_msg
+
+
+@patch("main.send_telegram_message")
+@patch("scraper.fetch_notices")
+def test_full_pipeline_cycle_with_mocked_scraper_and_telegram(
+    mock_fetch,
+    mock_send,
+    db_path,
+    integration_classifier,
+):
+    database.process_notices(HISTORICAL_BATCH, db_path=db_path)
+    mock_send.return_value = True
+
+    # Cycle 1: new notice arrives -> classified, alerted, marked sent
+    combined_scrape = list(HISTORICAL_BATCH) + [CONTROLLED_NOTICE]
+    mock_fetch.return_value = combined_scrape
+    cycle_1 = main.run_pipeline_cycle(
+        classifier=integration_classifier,
+        db_path=db_path,
+        test_mode=False,
+        send_status_messages=True,
+    )
+    assert cycle_1["status"] == "alerts_processed"
+    assert cycle_1["dispatched"] == 1
+    mock_send.assert_called_once()
+    sent_alert = mock_send.call_args[0][0]
+    assert "Result" in sent_alert
+    assert CONTROLLED_NOTICE["title"] in sent_alert
+    assert len(database.get_pending_notifications(db_path)) == 0
+
+    # Cycle 2: identical scrape -> no duplicate alert, completion status sent
+    mock_send.reset_mock()
+    cycle_2 = main.run_pipeline_cycle(
+        classifier=integration_classifier,
+        db_path=db_path,
+        test_mode=False,
+        interval_seconds=300,
+        send_status_messages=True,
+    )
+    assert cycle_2["status"] == "up_to_date"
+    mock_send.assert_called_once()
+    status_msg = mock_send.call_args[0][0]
+    assert "✅ SSC Website Check Complete" in status_msg
+    assert "📢 [NEW SSC NOTIFICATION]" not in status_msg

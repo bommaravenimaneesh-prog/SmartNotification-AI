@@ -50,12 +50,12 @@ ssc-ai-notifier/
 ├── scraper.py             # Browser automation scraper using Playwright for ssc.gov.in
 ├── telegram_bot.py        # Telegram notification sender using HTTP requests
 │
-├── test_telegram.py       # Diagnostic script to test Telegram connection
-├── test_scraper.py        # Diagnostic script to verify live scraping from ssc.gov.in
-├── test_database.py       # Isolated unit test suite for database and detection logic
-├── test_classifier.py     # Diagnostic script to test AI category predictions
-├── test_integration.py    # Full end-to-end integration test with controlled test notice
-├── test_automated.py      # Automated unit test suite with mocked external services (pytest)
+├── check_telegram.py      # Manual live diagnostic script to test Telegram connection
+├── check_scraper.py       # Manual live diagnostic script to verify scraping from ssc.gov.in
+├── test_database.py       # Automated pytest suite for database and detection logic
+├── test_classifier.py     # Automated pytest suite for ML classification and fallback
+├── test_integration.py    # Automated pytest end-to-end pipeline integration suite
+├── test_automated.py      # Automated pytest/unittest suite with mocked external services
 │
 ├── main.py                # Master orchestrator tying all modules together
 ├── training_data.csv      # Labeled training dataset of SSC notice titles & categories
@@ -173,28 +173,34 @@ The bot intercepts the interrupt signal, finishes any ongoing database write saf
 
 ---
 
-## 🧪 Testing Suite
+## 🧪 Testing & Diagnostics
 
-You can test individual components or run the full automated test suite:
+Automated tests and manual live diagnostics are kept strictly separate so normal `pytest` runs are fast, offline, and never contact `ssc.gov.in` or send real Telegram messages.
+
+### Automated Tests (Offline & Safe with `pytest`)
+Run the entire automated test suite (`test_automated.py`, `test_classifier.py`, `test_database.py`, and `test_integration.py`):
 
 ```powershell
-# 1. Run all 21 automated unit tests with mocked external services (Fast & Offline)
-pytest test_automated.py -v
+python -m pytest -v
+```
 
-# 2. Run the full pipeline integration test with a controlled test notice
-python test_integration.py
+You can also run an individual test file:
+```powershell
+python -m pytest test_automated.py -v
+python -m pytest test_classifier.py -v
+python -m pytest test_database.py -v
+python -m pytest test_integration.py -v
+```
 
-# 3. Test SQLite database logic & transactions (8 unit tests)
-python test_database.py
+### Manual Live Diagnostics (Contacts Real Services)
+Run these manually only when you want to verify your live internet connection, `ssc.gov.in` scraping, or Telegram delivery:
 
-# 4. Test ML model classification and confidence scores
-python test_classifier.py
+```powershell
+# 1. Test live scraping against https://ssc.gov.in/ (opens headless Chromium)
+python check_scraper.py
 
-# 5. Test live scraper against ssc.gov.in
-python test_scraper.py
-
-# 6. Test Telegram connection
-python test_telegram.py
+# 2. Send a real test message to your Telegram chat (requires .env)
+python check_telegram.py
 ```
 
 ---

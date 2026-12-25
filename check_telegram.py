@@ -1,6 +1,10 @@
 """
-test_telegram.py - Telegram Connection Diagnostic Script
----------------------------------------------------------
+check_telegram.py - Manual Live Telegram Connection Diagnostic Script
+---------------------------------------------------------------------
+Run manually (`python check_telegram.py`) to send a real test message.
+Not collected by pytest because it requires .env credentials and contacts
+the live Telegram Bot API.
+
 This script verifies that:
 1. python-dotenv and requests are installed.
 2. The local .env file exists and contains credentials.
