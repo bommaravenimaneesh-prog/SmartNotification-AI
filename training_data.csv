@@ -1,0 +1,46 @@
+# NOTE: The rows below are illustrative sample notices created for educational bootstrapping,
+# demonstrating how an NLP model learns keywords and patterns across different SSC categories.
+# In a real production system, hundreds of real historical notices should be collected and labeled.
+text,category
+"Notice of Combined Graduate Level Examination, 2026 (Apply Online)",Recruitment
+"Notice of Examination for Multi Tasking (Non-Technical) Staff and Havaldar 2026",Recruitment
+"Notice of Junior Engineer (Civil, Mechanical, Electrical) Examination 2026",Recruitment
+"Combined Higher Secondary (10+2) Level Examination 2026 Notification - Online Applications Invited",Recruitment
+"Sub-Inspector in Delhi Police and Central Armed Police Forces Examination 2026 Notice",Recruitment
+"Constable (GD) in Central Armed Police Forces (CAPFs) and SSF Recruitment Notification 2026",Recruitment
+"Declaration of Final Result of Combined Graduate Level Examination 2025",Result
+"Junior Engineer Examination 2025 - Declaration of Result of Computer Based Exam",Result
+"Combined Higher Secondary Level Examination 2025 - Marks of Qualified Candidates",Result
+"Multi Tasking Staff Examination 2025 - Declaration of Final List of Selected Candidates",Result
+"Stenographer Grade C and D Examination 2025 - Declaration of CBE and Skill Test Results",Result
+"Sub-Inspector in Delhi Police Exam 2025: List of Shortlisted Candidates for Medical Exam",Result
+"Schedule of Examinations to be held in the month of May and June 2026",Exam Schedule
+"Important Notice regarding Combined Graduate Level Examination 2026 Exam Schedule",Exam Schedule
+"Tentative Annual Calendar of Examinations for the Year 2026-2027",Exam Schedule
+"Multi Tasking Staff Examination 2025: Revised Date of Computer Based Examination",Exam Schedule
+"Important Notice: Schedule of Computer Based Examination for Junior Engineer Exam 2026",Exam Schedule
+"Notice regarding rescheduling of Paper-II for Stenographer Grade C and D Exam 2026",Exam Schedule
+"Final Answer Key along with Question Papers for Sub-Inspector in Delhi Police Exam 2025",Answer Key
+"Uploading of Tentative Answer Keys along with Candidates Response Sheets of MTS 2025",Answer Key
+"Tentative Answer Key Challenge System for Combined Graduate Level Exam Tier-I 2026",Answer Key
+"Junior Engineer Examination 2025 - Final Answer Keys and Marks Released",Answer Key
+"Uploading of Tentative Answer Key and Response Sheet for CHSL Examination 2025",Answer Key
+"Notice regarding submission of representation on Tentative Answer Key of CGL Exam 2026",Answer Key
+"Status / Download Admit Card for Combined Graduate Level Examination Tier-I 2026",Admit Card
+"Important Notice: E-Admit Card for Stenographer Grade C and D Examination 2025",Admit Card
+"Download Hall Ticket / Admission Certificate for Constable (GD) Examination 2026",Admit Card
+"Admit Card for Document Verification of Combined Higher Secondary Level Exam 2025",Admit Card
+"Notice regarding downloading of Call Letter for PET and PST of Sub-Inspector Exam 2026",Admit Card
+"Release of E-Admission Certificate for Junior Hindi Translator Examination 2026",Admit Card
+"Detailed Scheme and Syllabus of Examination for Combined Graduate Level Exam 2026",Syllabus
+"Revised Syllabus and Examination Pattern for Junior Engineer (Civil and Electrical) 2026",Syllabus
+"Important Notice regarding Indicative Syllabus for Computer Based Test of MTS Exam",Syllabus
+"Corrigendum regarding change in Syllabus for Paper-II of Selection Posts Phase-XIV",Syllabus
+"Scheme of Examination and Syllabus for Combined Higher Secondary (10+2) Exam 2026",Syllabus
+"Syllabus of Physical Standard Test and Physical Efficiency Test for Constable Exam",Syllabus
+"Corrigendum - I to the Notice of Combined Higher Secondary Level Examination 2026",Other
+"Addendum / Corrigendum regarding vacancy position for Constable (GD) Examination 2025",Other
+"Important Notice - Cancellation of Examination Centre for CGL Exam Tier-I in Srinagar",Other
+"General Advisory for candidates regarding submission of online application on portal",Other
+"List of Debarred Candidates in Examinations Conducted by Staff Selection Commission",Other
+"Notice regarding change of Commission headquarters and contact information",Other

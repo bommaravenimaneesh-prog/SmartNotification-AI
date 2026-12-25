@@ -1,0 +1,55 @@
+# Python Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+
+# Environment Variables & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# SQLite Database Files (keep local database private & preserved)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Machine Learning Models (regenerated from training_data.csv via train_model.py)
+*.pkl
+*.joblib
+models/
+
+# Python Bytecode & Cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local Logs, Locks & Temporary Files
+*.log
+*.log.*
+logs/
+*.lock
+*.pid
+*.tmp
+*.bak
+*.swp
+*.swo
+tmp/
+temp/
+
+# Playwright
+.playwright/
+
+# IDE & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
