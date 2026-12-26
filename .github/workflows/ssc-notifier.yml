@@ -1,0 +1,130 @@
+name: SSC AI Telegram Notifier
+
+on:
+  schedule:
+    # Approximately every 5 minutes (GitHub Actions schedules are best-effort)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ssc-notifier
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.66.0-noble
+      options: --ipc=host
+
+    steps:
+      - name: Checkout application code (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: app
+          persist-credentials: false
+
+      - name: Checkout persistent SQLite state branch
+        uses: actions/checkout@v4
+        with:
+          ref: state
+          path: state
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: /root/.cache/pip
+          key: pip-${{ hashFiles('app/requirements.txt') }}
+          restore-keys: pip-
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r app/requirements.txt
+
+      - name: Validate restored SQLite database and capture pre-run fingerprint
+        id: pre_state
+        run: |
+          python app/state_sync.py validate \
+            --db state/notices.db \
+            --min-notices 23 \
+            --require-status-id
+
+      - name: Run single SSC polling cycle
+        id: run_bot
+        working-directory: app
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DATABASE_PATH: ${{ github.workspace }}/state/notices.db
+          MODEL_PATH: ${{ github.workspace }}/.cache/ssc_classifier.joblib
+          LOCK_FILE: /tmp/bot.lock
+          LOG_FILE: /tmp/bot.log
+          CHECK_INTERVAL_SECONDS: "300"
+          SEND_STATUS_MESSAGES: "true"
+          PYTHONUNBUFFERED: "1"
+        run: python -u main.py --once --require-existing-db
+
+      - name: Persist meaningful SQLite state changes to state branch
+        if: always() && steps.pre_state.outcome == 'success'
+        env:
+          PRE_HASH: ${{ steps.pre_state.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/state"
+
+          POST_VALIDATION=$(python app/state_sync.py validate --db state/notices.db --min-notices 23)
+          echo "$POST_VALIDATION"
+          POST_HASH=$(python app/state_sync.py fingerprint --db state/notices.db)
+
+          if [ "$PRE_HASH" = "$POST_HASH" ]; then
+            echo "No meaningful database changes detected (only volatile timestamps). Skipping commit."
+            exit 0
+          fi
+
+          echo "Meaningful state change detected. Backing up and pushing to state branch..."
+          python app/state_sync.py backup --src state/notices.db --dest /tmp/notices.updated.db
+
+          cd state
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- notices.db
+          git commit -m "Update SSC notice state [skip ci]"
+
+          for attempt in 1 2 3; do
+            if git push origin HEAD:state; then
+              echo "State branch updated successfully on attempt $attempt."
+              exit 0
+            fi
+
+            echo "Push conflict detected on attempt $attempt. Fetching newer remote state and merging safely..."
+            git fetch origin state
+            git reset --hard origin/state
+            python "$GITHUB_WORKSPACE/app/state_sync.py" merge \
+              --target "$GITHUB_WORKSPACE/state/notices.db" \
+              --source /tmp/notices.updated.db
+            python "$GITHUB_WORKSPACE/app/state_sync.py" validate \
+              --db "$GITHUB_WORKSPACE/state/notices.db" \
+              --min-notices 23
+
+            MERGED_HASH=$(python "$GITHUB_WORKSPACE/app/state_sync.py" fingerprint --db "$GITHUB_WORKSPACE/state/notices.db")
+            git show origin/state:notices.db > /tmp/remote.db
+            REMOTE_HASH=$(python "$GITHUB_WORKSPACE/app/state_sync.py" fingerprint --db /tmp/remote.db)
+
+            if [ "$MERGED_HASH" = "$REMOTE_HASH" ]; then
+              echo "Merged state matches remote state. No push needed."
+              exit 0
+            fi
+
+            git add -- notices.db
+            git commit -m "Update SSC notice state (merged) [skip ci]"
+          done
+
+          echo "Failed to push state branch after 3 conflict-safe retries." >&2
+          exit 1

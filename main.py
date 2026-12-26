@@ -426,6 +426,11 @@ def main():
     parser.add_argument("--once", action="store_true", help="Execute a single check cycle and exit")
     parser.add_argument("--test-mode", "--dry-run", dest="test_mode", action="store_true", help="Simulate pipeline without sending Telegram messages")
     parser.add_argument("--baseline", action="store_true", help="Force current notices as baseline without sending alerts")
+    parser.add_argument(
+        "--require-existing-db",
+        action="store_true",
+        help="Refuse to start if DATABASE_PATH is missing, corrupt, or empty (used by GitHub Actions)",
+    )
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help=f"Check interval in seconds (min: {MIN_POLLING_INTERVAL}s, default: {DEFAULT_INTERVAL}s)")
     args = parser.parse_args()
 
@@ -491,8 +496,23 @@ def main():
         else:
             interval = args.interval
 
-        # 3. Initialize Database
+        # 3. Validate/Initialize Database
         db_path = DEFAULT_DB_PATH
+        if args.require_existing_db:
+            try:
+                from state_sync import validate_database
+                stats = validate_database(db_path, min_notices=1)
+                logger.info(
+                    f"Existing database verified: {stats['notices_count']} notice(s) "
+                    f"({stats['sent_count']} sent)."
+                )
+            except Exception as e:
+                logger.error(
+                    f"Fatal: --require-existing-db check failed for '{db_path}': {e}. "
+                    "Refusing to initialize a fresh database."
+                )
+                sys.exit(2)
+
         try:
             database.init_db(db_path)
         except Exception as e:
@@ -521,7 +541,7 @@ def main():
         if args.once or args.test_mode or args.baseline:
             mode_label = "Test Mode (Dry Run)" if args.test_mode else ("Baseline Establishment" if args.baseline else "Single Run")
             logger.info(f"Execution Mode: {mode_label}")
-            run_pipeline_cycle(
+            cycle_result = run_pipeline_cycle(
                 classifier=classifier,
                 db_path=db_path,
                 test_mode=args.test_mode,
@@ -529,6 +549,10 @@ def main():
                 interval_seconds=interval,
                 send_status_messages=config.SEND_STATUS_MESSAGES
             )
+            status = cycle_result.get("status") if isinstance(cycle_result, dict) else None
+            if status in ("database_error", "check_failed"):
+                logger.error(f"Execution finished with failure status: {status}")
+                sys.exit(1)
             logger.info("Execution complete. Exiting cleanly.")
             return
 
