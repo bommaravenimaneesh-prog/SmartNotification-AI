@@ -75,7 +75,7 @@ jobs:
         env:
           PRE_HASH: ${{ steps.pre_state.outputs.fingerprint }}
         run: |
-          set -euo pipefail
+          set -eu
           git config --global --add safe.directory "$GITHUB_WORKSPACE/state"
 
           POST_VALIDATION=$(python app/state_sync.py validate --db state/notices.db --min-notices 23)
