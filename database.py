@@ -36,10 +36,16 @@ DEFAULT_DB_PATH = config.DATABASE_PATH
 def get_connection(db_path: str = DEFAULT_DB_PATH) -> Generator[sqlite3.Connection, None, None]:
     """
     Context manager yielding an SQLite connection with transaction management.
+    - Creates missing parent directories automatically (e.g. /var/data/notices.db).
     - Automatically commits changes if the block succeeds.
     - Automatically rolls back changes if an exception occurs.
     - Always closes the connection in the finally block (prevents Windows file lock errors).
     """
+    if db_path and db_path != ":memory:" and not str(db_path).startswith("file:"):
+        parent_dir = os.path.dirname(os.path.abspath(db_path))
+        if parent_dir and not os.path.exists(parent_dir):
+            os.makedirs(parent_dir, exist_ok=True)
+
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row  # Enables column access by name (dict-like)
     try:
@@ -120,7 +126,38 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_notices_official_url ON notices(official_url)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_notices_status ON notices(notification_status)")
 
+        # Key-value state table (persists status_message_id across restarts)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS bot_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
     print(f"[Database] Initialized schema successfully at '{db_path}'.")
+
+
+def get_state(key: str, db_path: str = DEFAULT_DB_PATH) -> Optional[str]:
+    """Retrieves a persisted string value from the 'bot_state' table."""
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM bot_state WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        return row["value"] if row else None
+
+
+def set_state(key: str, value: str, db_path: str = DEFAULT_DB_PATH) -> None:
+    """Stores or updates a persisted string value in the 'bot_state' table."""
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO bot_state (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = CURRENT_TIMESTAMP
+        """, (key, str(value)))
 
 
 def is_database_empty(db_path: str = DEFAULT_DB_PATH) -> bool:

@@ -17,8 +17,10 @@ Execution Modes:
 import os
 import sys
 import time
+import signal
 import logging
 import argparse
+import threading
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
 
@@ -29,28 +31,26 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-# Load environment variables from .env
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
+import config
 import database
 from classifier import NoticeClassifier
 from telegram_bot import (
     send_telegram_message,
+    send_telegram_message_with_id,
+    edit_telegram_message,
     get_no_new_notices_status_message,
+    get_check_failed_status_message,
+    get_alerts_sent_status_message,
     STATUS_CHECK_FAILED,
 )
 import scraper
 
-import config
-
 DEFAULT_DB_PATH = config.DATABASE_PATH
 DEFAULT_MODEL_PATH = config.MODEL_PATH
 DEFAULT_INTERVAL = config.CHECK_INTERVAL_SECONDS
+DEFAULT_LOCK_FILE = config.LOCK_FILE
 MIN_POLLING_INTERVAL = 60  # Minimum 60 seconds to avoid server rate-limiting
+STATUS_MESSAGE_ID_KEY = "status_message_id"
 
 
 class SingleInstanceLock:
@@ -58,12 +58,15 @@ class SingleInstanceLock:
     Guarantees that only one instance of the monitoring loop runs at a time.
     Uses cross-platform file locking (msvcrt on Windows, fcntl on Unix).
     """
-    def __init__(self, lock_file: str = "bot.lock"):
+    def __init__(self, lock_file: str = DEFAULT_LOCK_FILE):
         self.lock_file = lock_file
         self.fp = None
 
     def acquire(self) -> bool:
         try:
+            lock_dir = os.path.dirname(os.path.abspath(self.lock_file))
+            if lock_dir and not os.path.exists(lock_dir):
+                os.makedirs(lock_dir, exist_ok=True)
             self.fp = open(self.lock_file, "w")
             if os.name == "nt":
                 import msvcrt
@@ -176,6 +179,71 @@ def format_alert_message(
     )
 
 
+def update_persistent_status_message(
+    message: str,
+    db_path: str = DEFAULT_DB_PATH,
+    test_mode: bool = False,
+) -> bool:
+    """
+    Maintains exactly one persistent Telegram status message:
+    - Reads 'status_message_id' from SQLite (bot_state table).
+    - If present, edits that existing message in place via editMessageText.
+    - On transient edit failure, logs a warning and does NOT send a duplicate.
+    - Only sends a new message when no ID exists yet or the old message was deleted/uneditable.
+    """
+    if test_mode:
+        logger.info(f"[TEST MODE] Would update persistent Telegram status message:\n{message}")
+        return True
+
+    saved_raw = None
+    try:
+        saved_raw = database.get_state(STATUS_MESSAGE_ID_KEY, db_path=db_path)
+    except Exception as e:
+        logger.warning(f"Could not read saved status_message_id from database: {e}")
+
+    saved_id = None
+    if saved_raw and str(saved_raw).strip().isdigit():
+        saved_id = int(str(saved_raw).strip())
+
+    if saved_id is not None:
+        try:
+            edit_result = edit_telegram_message(saved_id, message)
+        except Exception as e:
+            logger.warning(f"Error editing persistent status message: {e}")
+            edit_result = "failed"
+
+        if edit_result in ("edited", "not_modified"):
+            logger.info(f"Updated persistent Telegram status message (ID: {saved_id}, result: {edit_result}).")
+            return True
+
+        if edit_result == "failed":
+            logger.warning(
+                f"Failed to edit persistent status message (ID: {saved_id}). "
+                "Keeping stored ID and skipping new message to avoid duplicates."
+            )
+            return False
+
+        # edit_result == "not_found": fall through to create a single replacement
+        logger.info(f"Previous status message (ID: {saved_id}) was unavailable. Creating one replacement.")
+
+    try:
+        new_id = send_telegram_message_with_id(message)
+    except Exception as e:
+        logger.warning(f"Error sending persistent status message: {e}")
+        return False
+
+    if isinstance(new_id, int):
+        try:
+            database.set_state(STATUS_MESSAGE_ID_KEY, str(new_id), db_path=db_path)
+        except Exception as e:
+            logger.warning(f"Sent status message (ID: {new_id}) but failed to persist ID: {e}")
+        logger.info(f"Created persistent Telegram status message (ID: {new_id}).")
+        return True
+
+    logger.warning("Failed to create persistent Telegram status message.")
+    return False
+
+
 def run_pipeline_cycle(
     classifier: NoticeClassifier,
     db_path: str = DEFAULT_DB_PATH,
@@ -190,10 +258,9 @@ def run_pipeline_cycle(
     2. Validates that the scrape succeeded (does not treat empty scrape as 'no notices').
     3. Identifies new, updated, or baseline notices against SQLite.
     4. Predicts notice categories using ML.
-    5. Dispatches alerts to Telegram (or simulates in test_mode).
-    6. Sends periodic completion/status messages when no new notices are found.
-    7. Sends failure alerts if the check fails.
-    8. Confirms delivery before marking as notified in the database.
+    5. Dispatches separate alerts for each new/updated notice to Telegram (or simulates in test_mode).
+    6. Edits the single persistent Telegram status message after the cycle (if enabled).
+    7. Confirms delivery before marking as notified in the database.
     """
     start_time = datetime.now()
     start_str = start_time.strftime("%Y-%m-%d %H:%M:%S")
@@ -219,21 +286,14 @@ def run_pipeline_cycle(
             "SSC website check failed or returned 0 notices. "
             "Skipping database updates to protect historical records."
         )
-        if not test_mode and send_status_messages:
-            try:
-                delivered = send_telegram_message(STATUS_CHECK_FAILED)
-                if delivered:
-                    logger.info("Delivered 'Check Failed' alert to Telegram.")
-                else:
-                    logger.warning("Failed to deliver 'Check Failed' alert to Telegram.")
-            except Exception as e:
-                logger.warning(f"Error sending 'Check Failed' alert to Telegram: {e}")
-        elif test_mode:
-            logger.info(f"[TEST MODE] Check failed. Would send Telegram failure alert:\n{STATUS_CHECK_FAILED}")
-
         end_time = datetime.now()
+        end_str = end_time.strftime("%Y-%m-%d %H:%M:%S")
+        if send_status_messages:
+            fail_msg = get_check_failed_status_message(last_checked=end_str)
+            update_persistent_status_message(fail_msg, db_path=db_path, test_mode=test_mode)
+
         duration = (end_time - start_time).total_seconds()
-        logger.info(f"SSC Check Cycle Completed at {end_time.strftime('%Y-%m-%d %H:%M:%S')} (Duration: {duration:.1f}s)")
+        logger.info(f"SSC Check Cycle Completed at {end_str} (Duration: {duration:.1f}s)")
         return {"status": "check_failed", "error": error_msg or "0 notices returned"}
 
     logger.info(f"Successfully scraped {len(scraped_notices)} notices from official portal.")
@@ -242,20 +302,18 @@ def run_pipeline_cycle(
     logger.info(f"Processing notices against SQLite database at '{db_path}'...")
     try:
         if test_mode:
-            # In test mode, we analyze without modifying the actual database
             detection_results = database.process_notices(scraped_notices, db_path=db_path, force_baseline=False)
         else:
             detection_results = database.process_notices(scraped_notices, db_path=db_path, force_baseline=force_baseline)
     except Exception as e:
         logger.error(f"Database operation failed: {type(e).__name__}: {e}")
-        if not test_mode and send_status_messages:
-            try:
-                send_telegram_message(STATUS_CHECK_FAILED)
-            except Exception:
-                pass
         end_time = datetime.now()
+        end_str = end_time.strftime("%Y-%m-%d %H:%M:%S")
+        if not test_mode and send_status_messages:
+            fail_msg = get_check_failed_status_message(last_checked=end_str)
+            update_persistent_status_message(fail_msg, db_path=db_path, test_mode=False)
         duration = (end_time - start_time).total_seconds()
-        logger.info(f"SSC Check Cycle Completed at {end_time.strftime('%Y-%m-%d %H:%M:%S')} (Duration: {duration:.1f}s)")
+        logger.info(f"SSC Check Cycle Completed at {end_str} (Duration: {duration:.1f}s)")
         return {"status": "database_error", "error": str(e)}
 
     # 3. Handle Initial Baseline Run
@@ -264,16 +322,14 @@ def run_pipeline_cycle(
         logger.info(f"Initial baseline established with {baseline_count} historical notices.")
         logger.info("No individual alerts dispatched to avoid flooding your Telegram.")
 
-        if not test_mode and not force_baseline and send_status_messages:
-            status_msg = get_no_new_notices_status_message(interval_seconds)
-            try:
-                send_telegram_message(status_msg)
-            except Exception as e:
-                logger.warning(f"Could not send baseline status message: {e}")
-
         end_time = datetime.now()
+        end_str = end_time.strftime("%Y-%m-%d %H:%M:%S")
+        if not test_mode and not force_baseline and send_status_messages:
+            status_msg = get_no_new_notices_status_message(interval_seconds, last_checked=end_str)
+            update_persistent_status_message(status_msg, db_path=db_path, test_mode=False)
+
         duration = (end_time - start_time).total_seconds()
-        logger.info(f"SSC Check Cycle Completed at {end_time.strftime('%Y-%m-%d %H:%M:%S')} (Duration: {duration:.1f}s)")
+        logger.info(f"SSC Check Cycle Completed at {end_str} (Duration: {duration:.1f}s)")
         return {"status": "baseline_established", "count": baseline_count}
 
     # 4. Handle New & Updated Notices
@@ -288,28 +344,20 @@ def run_pipeline_cycle(
 
     if total_alerts == 0:
         logger.info("All notices are up-to-date. No new SSC notifications found in this check.")
-        if not test_mode and send_status_messages:
-            status_msg = get_no_new_notices_status_message(interval_seconds)
-            try:
-                delivered = send_telegram_message(status_msg)
-                if delivered:
-                    logger.info("Delivered 'No new notifications' status message to Telegram.")
-                else:
-                    logger.warning("Failed to deliver status message to Telegram.")
-            except Exception as e:
-                logger.warning(f"Error sending status message to Telegram: {e}")
-        elif test_mode:
-            logger.info(f"[TEST MODE] Check complete. No new notices. Would send status message:\n{get_no_new_notices_status_message(interval_seconds)}")
-
         end_time = datetime.now()
+        end_str = end_time.strftime("%Y-%m-%d %H:%M:%S")
+        if send_status_messages:
+            status_msg = get_no_new_notices_status_message(interval_seconds, last_checked=end_str)
+            update_persistent_status_message(status_msg, db_path=db_path, test_mode=test_mode)
+
         duration = (end_time - start_time).total_seconds()
-        logger.info(f"SSC Check Cycle Completed at {end_time.strftime('%Y-%m-%d %H:%M:%S')} (Duration: {duration:.1f}s)")
+        logger.info(f"SSC Check Cycle Completed at {end_str} (Duration: {duration:.1f}s)")
         return {"status": "up_to_date", "notices_checked": len(scraped_notices)}
 
     logger.info(f"Classifying and dispatching {total_alerts} alert(s)...")
     dispatched_count = 0
 
-    # Helper function to process an alert batch
+    # Helper function to process an alert batch (always sends separate alert messages)
     def process_alert_item(notice: Dict[str, Any], is_update: bool):
         nonlocal dispatched_count
         title = notice.get("title", "")
@@ -332,7 +380,7 @@ def run_pipeline_cycle(
             dispatched_count += 1
             return
 
-        # Deliver to Telegram
+        # Deliver separate alert to Telegram
         try:
             delivered = send_telegram_message(msg)
         except Exception as e:
@@ -356,8 +404,18 @@ def run_pipeline_cycle(
         process_alert_item(notice, is_update=True)
 
     end_time = datetime.now()
+    end_str = end_time.strftime("%Y-%m-%d %H:%M:%S")
+    if send_status_messages:
+        status_msg = get_alerts_sent_status_message(
+            dispatched=dispatched_count,
+            total=total_alerts,
+            interval_seconds=interval_seconds,
+            last_checked=end_str,
+        )
+        update_persistent_status_message(status_msg, db_path=db_path, test_mode=test_mode)
+
     duration = (end_time - start_time).total_seconds()
-    logger.info(f"SSC Check Cycle Completed at {end_time.strftime('%Y-%m-%d %H:%M:%S')} (Duration: {duration:.1f}s)")
+    logger.info(f"SSC Check Cycle Completed at {end_str} (Duration: {duration:.1f}s)")
     return {"status": "alerts_processed", "dispatched": dispatched_count, "total": total_alerts}
 
 
@@ -396,13 +454,31 @@ def main():
         sys.exit(1)
 
     # 1. Enforce single-instance lock to prevent overlapping monitoring loops
-    lock = SingleInstanceLock()
+    lock = SingleInstanceLock(lock_file=config.LOCK_FILE)
     if not lock.acquire():
         logger.error(
             "Another instance of SSC AI Notification Bot is already running! "
             "Only one monitoring process is permitted at a time."
         )
         sys.exit(1)
+
+    stop_event = threading.Event()
+
+    def handle_shutdown_signal(signum, frame):
+        try:
+            sig_name = signal.Signals(signum).name
+        except Exception:
+            sig_name = str(signum)
+        if not stop_event.is_set():
+            logger.info(
+                f"\n[Shutdown] Received signal {sig_name}. "
+                "Finishing any active step and shutting down cleanly..."
+            )
+            stop_event.set()
+
+    signal.signal(signal.SIGINT, handle_shutdown_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, handle_shutdown_signal)
 
     try:
         # 2. Enforce safe polling interval to avoid excessive requests
@@ -430,12 +506,13 @@ def main():
             logger.warning(f"Model file '{model_path}' not found. Training model automatically...")
             try:
                 from train_model import train_and_evaluate
-                train_and_evaluate()
+                train_and_evaluate(output_model=model_path)
                 classifier.load_model()
             except Exception as e:
                 logger.error(f"Failed to train fallback model: {e}. Classifier will use heuristic fallback.")
 
         logger.info(f"Database: '{db_path}'")
+        logger.info(f"Lock File: '{config.LOCK_FILE}'")
         logger.info(f"Classifier: '{classifier.model_path}' ({len(classifier.categories)} categories)")
         logger.info(f"Check Interval: {interval}s")
         logger.info(f"Send Status Messages: {config.SEND_STATUS_MESSAGES}")
@@ -457,10 +534,10 @@ def main():
 
         # 6. Continuous Monitoring Loop
         logger.info("Execution Mode: Continuous Real-Time Monitoring")
-        logger.info("Press Ctrl+C at any time to safely stop the bot.\n")
+        logger.info("Press Ctrl+C or send SIGTERM at any time to safely stop the bot.\n")
 
         check_number = 1
-        while True:
+        while not stop_event.is_set():
             logger.info(f"--- Starting SSC Check #{check_number} ---")
             run_pipeline_cycle(
                 classifier=classifier,
@@ -470,13 +547,18 @@ def main():
                 interval_seconds=interval,
                 send_status_messages=config.SEND_STATUS_MESSAGES
             )
+            if stop_event.is_set():
+                break
             next_check_time = datetime.now() + timedelta(seconds=interval)
             logger.info(
                 f"Next check scheduled in approximately {interval} seconds "
                 f"(at {next_check_time.strftime('%Y-%m-%d %H:%M:%S')}). Sleeping...\n"
             )
             check_number += 1
-            time.sleep(interval)
+            # Wakes up immediately if SIGTERM or SIGINT arrives
+            stop_event.wait(timeout=interval)
+
+        logger.info("[Shutdown] Bot stopped cleanly. Goodbye!")
 
     except KeyboardInterrupt:
         logger.info("\n[Shutdown] Received interrupt signal (Ctrl+C). Bot stopped cleanly. Goodbye!")

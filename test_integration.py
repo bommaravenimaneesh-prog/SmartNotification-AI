@@ -183,18 +183,24 @@ def test_corrigendum_revision_detected_as_update_not_new(db_path):
     assert "⚠️ <b>[SSC UPDATE / CORRIGENDUM]</b>" in update_msg
 
 
+@patch("main.edit_telegram_message")
+@patch("main.send_telegram_message_with_id")
 @patch("main.send_telegram_message")
 @patch("scraper.fetch_notices")
 def test_full_pipeline_cycle_with_mocked_scraper_and_telegram(
     mock_fetch,
     mock_send,
+    mock_send_id,
+    mock_edit,
     db_path,
     integration_classifier,
 ):
     database.process_notices(HISTORICAL_BATCH, db_path=db_path)
     mock_send.return_value = True
+    mock_send_id.return_value = 9001
+    mock_edit.return_value = "edited"
 
-    # Cycle 1: new notice arrives -> classified, alerted, marked sent
+    # Cycle 1: new notice arrives -> separate alert sent, 1 persistent status message created
     combined_scrape = list(HISTORICAL_BATCH) + [CONTROLLED_NOTICE]
     mock_fetch.return_value = combined_scrape
     cycle_1 = main.run_pipeline_cycle(
@@ -209,10 +215,15 @@ def test_full_pipeline_cycle_with_mocked_scraper_and_telegram(
     sent_alert = mock_send.call_args[0][0]
     assert "Result" in sent_alert
     assert CONTROLLED_NOTICE["title"] in sent_alert
+    mock_send_id.assert_called_once()
+    mock_edit.assert_not_called()
+    assert database.get_state("status_message_id", db_path=db_path) == "9001"
     assert len(database.get_pending_notifications(db_path)) == 0
 
-    # Cycle 2: identical scrape -> no duplicate alert, completion status sent
+    # Cycle 2: identical scrape -> no duplicate alert, existing status message EDITED in place
     mock_send.reset_mock()
+    mock_send_id.reset_mock()
+    mock_edit.reset_mock()
     cycle_2 = main.run_pipeline_cycle(
         classifier=integration_classifier,
         db_path=db_path,
@@ -221,7 +232,10 @@ def test_full_pipeline_cycle_with_mocked_scraper_and_telegram(
         send_status_messages=True,
     )
     assert cycle_2["status"] == "up_to_date"
-    mock_send.assert_called_once()
-    status_msg = mock_send.call_args[0][0]
+    mock_send.assert_not_called()
+    mock_send_id.assert_not_called()
+    mock_edit.assert_called_once()
+    assert mock_edit.call_args[0][0] == 9001
+    status_msg = mock_edit.call_args[0][1]
     assert "✅ SSC Website Check Complete" in status_msg
     assert "📢 [NEW SSC NOTIFICATION]" not in status_msg

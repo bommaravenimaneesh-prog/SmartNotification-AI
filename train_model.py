@@ -187,7 +187,10 @@ def train_and_evaluate(csv_path: str = DATASET_FILE, output_model: str = MODEL_O
     final_pipeline = build_pipeline()
     final_pipeline.fit(X, y)
 
-    # Save to disk
+    # Save to disk (create parent directory if saving to e.g. /var/data/...)
+    output_dir = os.path.dirname(os.path.abspath(output_model))
+    if output_dir and not os.path.exists(output_dir):
+        os.makedirs(output_dir, exist_ok=True)
     joblib.dump(final_pipeline, output_model)
     print(f"[Success] Trained pipeline saved to: '{output_model}'")
     print(f"Supported Categories ({len(final_pipeline.classes_)}): {list(final_pipeline.classes_)}")

@@ -109,14 +109,15 @@ All settings can be adjusted in your local `.env` file:
 | `TELEGRAM_BOT_TOKEN` | *None* | Bot token obtained from `@BotFather`. |
 | `TELEGRAM_CHAT_ID` | *None* | Numeric chat ID obtained from `@userinfobot`. |
 | `CHECK_INTERVAL_SECONDS` | `300` | How often to check `ssc.gov.in` (in seconds). Default: 300s (5 minutes). Hard minimum: 60s. |
-| `SEND_STATUS_MESSAGES` | `true` | Send periodic "✅ Check Complete" and "⚠️ Check Failed" status messages to Telegram. |
-| `DATABASE_PATH` | `notices.db` | Local SQLite database file path. |
+| `SEND_STATUS_MESSAGES` | `true` | Maintain a single persistent Telegram status message edited after each cycle (`editMessageText`). |
+| `DATABASE_PATH` | `notices.db` | Local SQLite database file path (stores both `notices` and `bot_state`). |
 | `MODEL_PATH` | `ssc_classifier.joblib` | Saved machine learning pipeline file. |
 | `MAX_SCRAPER_RETRIES` | `2` | Number of retries if website times out. |
 | `REQUEST_TIMEOUT_SECONDS` | `45` | HTTP request timeout for Playwright and Telegram. |
 | `MAX_PAGES_TO_SCRAPE` | `1` | Number of Notice Board pages to inspect. |
 | `LOG_LEVEL` | `INFO` | Console & file logging verbosity (`DEBUG`, `INFO`, `WARNING`). |
 | `LOG_FILE` | `bot.log` | Path for persistent execution logs. |
+| `LOCK_FILE` | `bot.lock` | Single-instance lock file path. |
 
 ---
 
@@ -129,18 +130,24 @@ python main.py
 ```
 - **Sequential Non-Overlapping Cycles:** Each check logs its start time and completion time. The 5-minute timer starts *after* the previous check completes, ensuring checks never overlap.
 - **Single Process Guarantee:** Uses native file locking (`bot.lock`) to prevent multiple conflicting monitor processes from running simultaneously.
-- **Immediate Alerts for New Notices:** Delivers title, ML category, date, official document URL, and portal source page.
-- **Periodic Status Messages:** If no new notices appear in a check cycle, sends:
-  ```text
-  ✅ SSC Website Check Complete
-  No new SSC notifications found in this check.
-  The next check is scheduled in approximately 5 minutes.
-  ```
-- **Failure Notification & Safe Retry:** If the website cannot be verified or times out, sends:
-  ```text
-  ⚠️ SSC Website Check Failed
-  I could not verify the SSC website successfully. I will retry after the configured interval.
-  ```
+- **Immediate Separate Alerts for New Notices:** Each new or updated SSC notice sends its own separate Telegram alert with title, ML category, date, official document URL, and portal source page.
+- **Single Persistent Status Message:** When `SEND_STATUS_MESSAGES=true`, the bot creates **one** status message and edits it in place after each monitoring cycle using Telegram's `editMessageText` API instead of sending a new status message every 5 minutes.
+  - The message ID is stored in the SQLite `bot_state` table under the key `status_message_id`.
+  - After application restarts, the bot reads `status_message_id` from SQLite and continues editing the same status message.
+  - On transient edit failures, the bot keeps the stored ID and does **not** send a duplicate message; it only creates a replacement if Telegram reports the old message no longer exists or cannot be edited.
+  - Example status text when no new notices are found:
+    ```text
+    ✅ SSC Website Check Complete
+    No new SSC notifications found in this check.
+    The next check is scheduled in approximately 5 minutes.
+    🕒 Last checked: 2026-12-26 11:00:00
+    ```
+  - Example status text when a website check fails or returns incomplete results:
+    ```text
+    ⚠️ SSC Website Check Failed
+    I could not verify the SSC website successfully. I will retry after the configured interval.
+    🕒 Last checked: 2026-12-26 11:00:00
+    ```
 - To customize the check interval on the fly (e.g. every 10 minutes):
   ```powershell
   python main.py --interval 600
@@ -162,11 +169,12 @@ python main.py --test-mode
 
 ## 🛑 How to Stop the Bot Safely
 
-When running continuous monitoring, **press `Ctrl + C`** in your PowerShell terminal.
+When running continuous monitoring locally, **press `Ctrl + C`** in your PowerShell terminal. On Linux/Docker hosts (such as Render), sending `SIGTERM` triggers the same graceful shutdown.
 
-The bot intercepts the interrupt signal, finishes any ongoing database write safely, logs a clean exit message, and shuts down:
+The bot catches both `SIGINT` and `SIGTERM`, finishes any active database write or notification step safely, releases `LOCK_FILE`, logs a clean exit message, and exits without sleeping for the rest of the interval:
 ```text
-2026-10-23 17:35:00 [INFO] [Shutdown] Received interrupt signal (Ctrl+C). Bot stopped cleanly. Goodbye!
+[Shutdown] Received signal SIGTERM. Finishing any active step and shutting down cleanly...
+[Shutdown] Bot stopped cleanly. Goodbye!
 ```
 > [!CAUTION]
 > Avoid closing the terminal window with the red X while an operation is running. Using `Ctrl + C` guarantees all SQLite database connections are committed and closed cleanly.
@@ -211,8 +219,32 @@ python check_telegram.py
 - **How it works:** You run `python main.py` in your terminal.
 - **Important Requirement:** Your computer must remain **turned on, awake, and connected to the internet**. If your laptop goes to sleep, hibernates, or loses Wi-Fi, the bot cannot scrape the website or send alerts until you wake it up.
 
-### Deploying to an Always-On Host (VPS / Cloud)
-If you want 24/7 monitoring without leaving your personal laptop running:
+### Deploying to Render (Background Worker with Docker)
+To run 24/7 on Render without keeping your personal computer on:
+1. **Service type:** **Background Worker**
+2. **Runtime:** **Docker** *(uses the repository's `Dockerfile`, based on `mcr.microsoft.com/playwright/python:v1.66.0-noble`, which matches `playwright==1.66.0` in `requirements.txt`)*
+3. **Start command:** `python -u main.py`
+4. **Instance count:** Use **exactly 1 worker instance** (do not enable autoscaling; `bot.lock` only prevents duplicate processes inside a single container).
+5. **Persistent Disk:** Attach a persistent disk mounted at **`/var/data`**.
+6. **Environment variables** *(set in the Render Dashboard — never commit `.env`)*:
+   - Required secrets: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
+   - Persistent paths & monitoring settings:
+     - `DATABASE_PATH=/var/data/notices.db`
+     - `MODEL_PATH=/var/data/ssc_classifier.joblib`
+     - `LOCK_FILE=/var/data/bot.lock`
+     - `LOG_FILE=/var/data/bot.log`
+     - `CHECK_INTERVAL_SECONDS=300`
+     - `SEND_STATUS_MESSAGES=true`
+7. **Costs & Limits:** Render Background Workers and Persistent Disks are paid features (not available on the free tier). This repository does not create or deploy any cloud infrastructure automatically.
+
+### One-Time SQLite Database Migration (`/var/data/notices.db`)
+Before starting the Render worker for the first time, migrate your existing local `notices.db` so all previously sent notice records and deduplication history are preserved:
+1. **Stop any running local instance** of the bot so SQLite finishes all writes cleanly.
+2. **Create a backup copy** of your local `notices.db` and keep that original local backup safe.
+3. **Copy your backed-up `notices.db` to `/var/data/notices.db`** on the Render persistent disk (for example via Render Shell / `scp`).
+4. **Do not replace `notices.db` with an empty database** — an empty database loses all prior notice history and `bot_state` (`status_message_id`). On first startup with the migrated database, the bot automatically creates the `bot_state` table if it is not yet present without altering any existing `notices` rows.
+
+### Other Always-On Hosting Options (VPS / Cloud)
 1. **Linux Virtual Private Server (VPS):** A lightweight cloud server (e.g., Ubuntu on DigitalOcean, Hetzner, or AWS Lightsail) can run the bot 24/7 inside a `systemd` service or Docker container.
 2. **Costs & Limits:** Cloud servers are generally **not completely free**. A basic VPS costs around \$4–\$6/month. "Free-tier" cloud platforms often put inactive processes to sleep after 15 minutes or restrict background Chromium browsers.
 3. **No Automatic Deployment:** This project does not deploy or create any cloud infrastructure automatically. Do not sign up for hosting or incur costs without evaluating your own needs.

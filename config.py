@@ -74,6 +74,7 @@ MAX_PAGES_TO_SCRAPE: int = get_env_int("MAX_PAGES_TO_SCRAPE", default=1, min_val
 AUTO_BASELINE_FIRST_RUN: bool = get_env_bool("AUTO_BASELINE_FIRST_RUN", default=True)
 SEND_STATUS_MESSAGES: bool = get_env_bool("SEND_STATUS_MESSAGES", default=get_env_bool("ENABLE_STATUS_MESSAGES", default=True))
 
-# --- Logging Configuration ---
+# --- Logging & Process Lock Configuration ---
 LOG_LEVEL: str = get_env_str("LOG_LEVEL", "INFO").upper()
 LOG_FILE: str = get_env_str("LOG_FILE", "bot.log")
+LOCK_FILE: str = get_env_str("LOCK_FILE", "bot.lock")

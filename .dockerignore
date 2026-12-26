@@ -1,0 +1,51 @@
+# Version control & editor files
+.git
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets & local environment files (NEVER bake into image)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Virtual environments & Python caches
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local runtime state (persisted via Render disk at /var/data)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.log.*
+logs/
+*.lock
+*.pid
+*.tmp
+*.bak
+
+# Pre-trained local models (regenerated from training_data.csv or stored on disk)
+*.joblib
+*.pkl
+models/
+
+# Local tests & manual diagnostic helpers not needed in production container
+test_*.py
+check_*.py
+get_chat_id.py
