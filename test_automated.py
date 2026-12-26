@@ -323,6 +323,44 @@ class TestScraperLogic(unittest.TestCase):
         clean = scraper.normalize_text(raw)
         self.assertEqual(clean, "Notice - 'Important' Update")
 
+    @patch("scraper.time.sleep")
+    @patch("scraper.time.monotonic", side_effect=[10.0, 55.25, 60.0, 105.5])
+    @patch("playwright.sync_api.sync_playwright")
+    def test_fetch_notices_logs_timeout_diagnostics(self, mock_sync_pw, mock_monotonic, mock_sleep):
+        """Logs attempt/max_retries, elapsed seconds, and Playwright timeout error text."""
+        import io
+        from contextlib import redirect_stdout
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        mock_page = MagicMock()
+        mock_page.goto.side_effect = [
+            PlaywrightTimeoutError("Page.goto: Timeout 45000ms exceeded on attempt 1"),
+            PlaywrightTimeoutError("Page.goto: Timeout 45000ms exceeded on attempt 2"),
+        ]
+        mock_browser = MagicMock()
+        mock_browser.new_page.return_value = mock_page
+        mock_pw = MagicMock()
+        mock_pw.chromium.launch.return_value = mock_browser
+        mock_sync_pw.return_value.__enter__.return_value = mock_pw
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = scraper.fetch_notices(max_items=5, max_pages=1, timeout_ms=45000, max_retries=2)
+
+        output = buf.getvalue()
+        self.assertEqual(result, [])
+        self.assertIn("Attempt 1/2 timed out after 45.25s", output)
+        self.assertIn("Page.goto: Timeout 45000ms exceeded on attempt 1", output)
+        self.assertIn("Attempt 2/2 timed out after 45.50s", output)
+        self.assertIn("Page.goto: Timeout 45000ms exceeded on attempt 2", output)
+        self.assertIn("Playwright timed out reaching ssc.gov.in after multiple attempts.", output)
+        mock_sleep.assert_called_once_with(5)
+        mock_pw.chromium.launch.assert_called_with(headless=True)
+        self.assertEqual(mock_page.goto.call_count, 2)
+        for call in mock_page.goto.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], 45000)
+            self.assertEqual(call.kwargs["wait_until"], "domcontentloaded")
+
 
 class TestMainPipeline(unittest.TestCase):
     """Verifies pipeline orchestration, status messages, alerts, and error states."""

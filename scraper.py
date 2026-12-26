@@ -114,6 +114,7 @@ def fetch_notices(
     intercepted_api_records: List[Dict[str, Any]] = []
 
     for attempt in range(1, max_retries + 1):
+        attempt_start = time.monotonic()
         try:
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
@@ -227,7 +228,12 @@ def fetch_notices(
                 browser.close()
                 return notices
 
-        except PlaywrightTimeoutError:
+        except PlaywrightTimeoutError as e:
+            elapsed = time.monotonic() - attempt_start
+            print(
+                f"[Scraper Warning] Attempt {attempt}/{max_retries} timed out after "
+                f"{elapsed:.2f}s reaching {SSC_HOMEPAGE_URL}: {e}"
+            )
             if attempt < max_retries:
                 time.sleep(5)
                 continue
